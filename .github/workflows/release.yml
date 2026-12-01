@@ -35,6 +35,9 @@ jobs:
           }
       - name: Build release
         run: cargo build --release --locked
+      - name: Check for VC++ runtime dependency
+        shell: pwsh
+        run: ./installer/check-deps.ps1
       - name: Build installer
         shell: pwsh
         run: ./installer/build.ps1 -Version $env:TAG.TrimStart('v')

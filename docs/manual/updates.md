@@ -35,7 +35,8 @@ Checking works without administrator rights; pausing, resuming and installing ne
 **Last checked** and **last installed** show when Windows last did each.
 **Open Windows Update** opens the same page in Windows Settings.
 
-Driver updates are in the [Driver Manager](drivers.md#windows-update-drivers).
+Driver updates are in the [Driver Manager](drivers.md#windows-update-drivers). This list never includes drivers, so
+**Install N selected** here can't install a graphics driver.
 
 ### Update history
 
@@ -90,3 +91,9 @@ Each app ends as one of the following:
 - an error with the reason.
 
 Updated apps drop off the list. **Log** opens the full output, saved in `%LOCALAPPDATA%\Wield\app-installs\`.
+
+Apps whose installer also replaces your NVIDIA graphics driver, such as the NVIDIA CUDA Toolkit, are shown with an
+**Includes an NVIDIA graphics driver** badge and no tick box. Wield never updates them silently, here or with
+**Update all apps** in [App Installer](apps.md). Check
+[reported problems with NVIDIA drivers](drivers.md#reported-problems-with-nvidia-drivers) first, then update them
+yourself with the publisher's installer.

@@ -167,7 +167,7 @@ impl UpdateManager {
                     }
                     Msg::AppScan(r, known) => {
                         if let Ok(v) = &r {
-                            self.selected = v.iter().filter(|u| !self.is_excluded(&u.name)).map(|u| u.id.clone()).collect();
+                            self.selected = v.iter().filter(|u| !self.is_excluded(&u.name) && !nvidia_driver(u)).map(|u| u.id.clone()).collect();
                             let n = self.selected.len();
                             if n == 0 {
                                 toasts.success(ctx, "All your apps are up to date.");
@@ -513,6 +513,19 @@ impl UpdateManager {
                             ui.label(RichText::new(format!("{} All the apps Wield could check are up to date.", icon::CHECK_CIRCLE)).color(theme::green()));
                         }
                         for u in &v {
+                            if nvidia_driver(u) {
+                                // Its installer also installs an NVIDIA graphics driver: never updated silently or in bulk.
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(icon::WARNING).color(theme::orange()));
+                                    ui.label(RichText::new(&u.name).strong());
+                                    ui.label(RichText::new(format!("{}  →  {}", u.version, u.available)).color(theme::text_dim()));
+                                    theme::badge(ui, "Includes an NVIDIA graphics driver", theme::orange());
+                                });
+                                ui.indent(format!("nvpkg_{}", u.id), |ui| {
+                                    ui.add(egui::Label::new(RichText::new("Wield doesn't update this silently, because its installer also replaces your NVIDIA graphics driver. Check Driver Manager → Driver updates for problems reported with NVIDIA's drivers, then update it yourself with the publisher's installer.").small().color(theme::text_dim())).wrap());
+                                });
+                                continue;
+                            }
                             ui.horizontal(|ui| {
                                 let mut on = self.selected.contains(&u.id);
                                 if ui.add_enabled(!busy, egui::Checkbox::new(&mut on, RichText::new(&u.name).strong())).changed() {
@@ -529,9 +542,9 @@ impl UpdateManager {
                         }
                         if !v.is_empty() {
                             ui.add_space(8.0);
-                            let n = self.selected.len();
+                            let chosen: Vec<Upgrade> = v.iter().filter(|u| self.selected.contains(&u.id) && !nvidia_driver(u)).cloned().collect();
+                            let n = chosen.len();
                             ui.horizontal(|ui| {
-                                let chosen: Vec<Upgrade> = v.iter().filter(|u| self.selected.contains(&u.id)).cloned().collect();
                                 if ui.add_enabled(n > 0 && !busy, egui::Button::new(RichText::new(format!("{} Update {n} app{}", icon::DOWNLOAD_SIMPLE, if n == 1 { "" } else { "s" })).color(theme::on_accent())).fill(theme::accent()).min_size(vec2(0.0, 32.0))).on_hover_text("Downloads and installs each update silently, one after another. Close the apps first for the smoothest update.").clicked() {
                                     self.start_batch(&ctx, chosen.clone(), false);
                                 }
@@ -718,6 +731,11 @@ impl UpdateManager {
             self.batch = None;
         }
     }
+}
+
+/// App updates that would also install an NVIDIA graphics driver (e.g. the CUDA Toolkit).
+fn nvidia_driver(u: &Upgrade) -> bool {
+    crate::tools::drivers::gpu::installs_nvidia_driver(&u.id, &u.name)
 }
 
 fn or_never(s: &str) -> &str {

@@ -128,6 +128,16 @@ pub fn parse_nvidia(body: &[u8]) -> Result<NvidiaDriver, String> {
     Ok(NvidiaDriver { name: s("Name"), version, date: s("ReleaseDateTime").get(..10).unwrap_or("").to_string(), download, details: s("DetailsURL") })
 }
 
+/// True for app packages whose installer also installs an NVIDIA graphics driver (the CUDA Toolkit
+/// installs one silently by default). Wield never updates these silently or in bulk.
+pub fn installs_nvidia_driver(id: &str, name: &str) -> bool {
+    let id = id.to_lowercase();
+    let name = name.to_lowercase();
+    id == "nvidia.cuda"
+        || id.starts_with("nvidia.cuda.")
+        || (name.contains("nvidia") && ["graphics driver", "display driver", "game ready", "studio driver", "cuda toolkit"].iter().any(|k| name.contains(k)))
+}
+
 /// 617.42 > 616.92
 pub fn newer(latest: &str, installed: &str) -> bool {
     let p = |s: &str| s.split('.').map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
@@ -173,6 +183,28 @@ mod tests {
         assert_eq!(d.version, "617.42");
         assert_eq!(d.date, "2026-10-06");
         assert!(parse_nvidia(br#"{"criteria":{"IsSupported":{"state":"false"}}}"#).is_err());
+    }
+
+    #[test]
+    fn spots_packages_with_nvidia_drivers() {
+        assert!(installs_nvidia_driver("Nvidia.CUDA", "NVIDIA CUDA Toolkit"));
+        assert!(installs_nvidia_driver("Some.Id", "NVIDIA Graphics Driver 621.40"));
+        assert!(!installs_nvidia_driver("Nvidia.PhysX", "NVIDIA PhysX System Software"));
+        assert!(!installs_nvidia_driver("Nvidia.GeForceNow", "NVIDIA GeForce NOW"));
+        assert!(!installs_nvidia_driver("7zip.7zip", "7-Zip"));
+    }
+
+    #[test]
+    fn spots_nvidia_drivers_on_windows_update() {
+        use super::super::wu::DriverUpdate;
+        let nv = DriverUpdate { title: "NVIDIA - Display - 32.0.15.6094".into(), manufacturer: "NVIDIA".into(), class: "Display".into(), ..Default::default() };
+        assert!(nv.is_nvidia_display());
+        assert_eq!(nv.nvidia_version().as_deref(), Some("560.94"));
+        let audio = DriverUpdate { title: "NVIDIA - MEDIA - 1.3.40.14".into(), manufacturer: "NVIDIA".into(), class: "MEDIA".into(), ..Default::default() };
+        assert!(!audio.is_nvidia_display());
+        assert_eq!(audio.nvidia_version(), None);
+        let intel = DriverUpdate { title: "Intel Corporation - Display - 32.0.101.6078".into(), manufacturer: "Intel Corporation".into(), class: "Display".into(), ..Default::default() };
+        assert!(!intel.is_nvidia_display());
     }
 
     #[test]

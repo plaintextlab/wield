@@ -234,20 +234,47 @@ pub fn upgrade_all(tx: Sender<Progress>, ctx: eframe::egui::Context) {
         return;
     };
     send(Progress::Start(0));
-    let args: Vec<String> = ["upgrade", "--all", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"].iter().map(|s| s.to_string()).collect();
     let mut log = Vec::new();
-    let res = sys::run_streaming(&wg.display().to_string(), &args, |l| {
-        if l.is_empty() {
+    // `upgrade --all` would also run installers that replace the NVIDIA graphics driver (the CUDA Toolkit).
+    // Wield never does that silently, so when one is pending the others are updated one by one instead.
+    let (held, others): (Vec<_>, Vec<_>) = match crate::tools::updates::appupdates::scan() {
+        Ok(v) => v.into_iter().partition(|u| crate::tools::drivers::gpu::installs_nvidia_driver(&u.id, &u.name)),
+        Err(e) => {
+            send(Progress::Finished(0, Outcome::Failed(format!("Couldn't list the pending updates: {e}"))));
+            send(Progress::Done(save_log(&log)));
             return;
         }
-        if let Some(p) = parse_percent(l) {
-            let _ = tx.send(Progress::Percent(p));
-        } else {
-            log.push(l.to_string());
-            let _ = tx.send(Progress::Line(l.to_string()));
+    };
+    let common = ["--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"];
+    let runs: Vec<Vec<String>> = if held.is_empty() {
+        vec![["upgrade", "--all"].iter().map(|s| s.to_string()).chain(common.iter().map(|s| s.to_string())).collect()]
+    } else {
+        for u in &held {
+            let msg = format!("Skipped {}: it also installs an NVIDIA graphics driver. Update it yourself after checking Driver Manager.", u.name);
+            log.push(msg.clone());
+            let _ = tx.send(Progress::Line(msg));
         }
-        ctx.request_repaint();
-    });
+        others.iter().map(|u| ["upgrade", "--id", u.id.as_str(), "--exact", "--source", "winget", "--include-unknown"].iter().map(|s| s.to_string()).chain(common.iter().map(|s| s.to_string())).collect()).collect()
+    };
+    let mut res: Result<i32, String> = Ok(0);
+    for args in &runs {
+        let r = sys::run_streaming(&wg.display().to_string(), args, |l| {
+            if l.is_empty() {
+                return;
+            }
+            if let Some(p) = parse_percent(l) {
+                let _ = tx.send(Progress::Percent(p));
+            } else {
+                log.push(l.to_string());
+                let _ = tx.send(Progress::Line(l.to_string()));
+            }
+            ctx.request_repaint();
+        });
+        // Keep the first failure; later packages still get their turn.
+        if matches!(res, Ok(0)) {
+            res = r;
+        }
+    }
     let text = log.join("\n");
     let o = match res {
         Ok(c) if c == 0 || text.contains("Successfully installed") => Outcome::Installed,
@@ -259,6 +286,12 @@ pub fn upgrade_all(tx: Sender<Progress>, ctx: eframe::egui::Context) {
             }
         }
         Err(e) => Outcome::Failed(e),
+    };
+    let o = if runs.is_empty() {
+        let names = held.iter().map(|u| u.name.as_str()).collect::<Vec<_>>().join(", ");
+        Outcome::Failed(format!("Nothing was updated. {names} also installs an NVIDIA graphics driver, so Wield leaves it for you to update yourself."))
+    } else {
+        o
     };
     send(Progress::Finished(0, o));
     send(Progress::Done(save_log(&log)));

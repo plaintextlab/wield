@@ -95,7 +95,9 @@ first.
 ## Updating apps
 
 **Update all apps** updates every installed app winget knows about, including apps you didn't install with Wield.
-It runs silently and shows its progress the same way.
+It runs silently and shows its progress the same way. Apps whose installer also replaces the NVIDIA graphics driver
+(such as the NVIDIA CUDA Toolkit) are skipped and named in the progress; update those yourself after checking
+[reported problems with NVIDIA drivers](drivers.md#reported-problems-with-nvidia-drivers).
 
 ## Tips
 

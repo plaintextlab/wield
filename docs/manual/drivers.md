@@ -76,9 +76,12 @@ There's a card for each graphics chip:
   card, Windows version, and desktop or laptop.
   - It shows your installed version in NVIDIA's numbering (for example 616.92) and whether a newer one exists.
   - Choose **Game Ready** (for games) or **Studio** (tested with creative apps).
+  - Before offering a driver, Wield checks whether users have reported problems with that version. See
+    [Reported problems with NVIDIA drivers](#reported-problems-with-nvidia-drivers).
   - **Download and install** downloads NVIDIA's installer (about 700 MB) and checks it's digitally signed by NVIDIA
     before opening it. Then follow NVIDIA's installer; **Custom → Clean installation** resets NVIDIA's settings,
-    which helps if you've had problems. The screen may flicker while it installs.
+    which helps if you've had problems. The screen may flicker while it installs. If problems were reported, or Wield
+    couldn't check, a confirm step shows them first.
   - **Release notes** opens NVIDIA's page for that driver.
 - **AMD:** AMD has no public driver lookup, so Wield shows the installed version and opens AMD's driver page, whose
   Auto-Detect tool installs the right driver.
@@ -97,10 +100,52 @@ Microsoft. After the check:
 - untick any you don't want and click **Install N selected** (administrator);
 - progress shows in **Details**; a message says when Windows needs a restart to finish.
 
+NVIDIA graphics drivers that Windows Update offers are the exception. They have no tick box and are never part of
+**Install N selected**. Each one shows its NVIDIA version number and any
+[reported problems](#reported-problems-with-nvidia-drivers), and has its own **Install this NVIDIA driver…** button
+with a confirm step.
+
 If a policy keeps drivers out of Windows Update, which is common on work PCs, a warning says so.
 **Open Windows Update optional updates** opens the same list in Windows Settings.
 
 Create a restore point first for peace of mind ([Backup & Restore → System Restore](backup.md#system-restore)).
+
+### Reported problems with NVIDIA drivers
+
+New NVIDIA drivers sometimes bring new bugs, so Wield checks each NVIDIA driver it offers, from NVIDIA or from
+Windows Update, before you install it. The check runs with **Check for driver updates** and asks NVIDIA's own GeForce
+forums, where NVIDIA collects driver feedback:
+
+- **NVIDIA's open issues**: NVIDIA opens a feedback thread for every Game Ready driver and lists the bugs it has
+  confirmed but not yet fixed in that version.
+- **Users' reports**: bug reports in NVIDIA's driver forum that name that version in their title, most discussed
+  first.
+
+What you see next to the driver:
+
+| Shows | Means |
+|---|---|
+| An orange panel: **Problems reported with 621.40: NVIDIA lists 1 open issue · 3 user reports on NVIDIA's forum** | The issues, up to five reports (click one to read it) and a link to NVIDIA's feedback thread |
+| **No problems reported with 621.40 on NVIDIA's forum so far** | Nothing found yet; new drivers can still get reports in their first days |
+| An orange panel: **Couldn't check for reported issues…** | The forum couldn't be reached or answered unexpectedly. Look at the forum yourself (button) before installing |
+
+Reports are what users say, not confirmed bugs. Many only affect certain cards, games or monitors, so read the ones
+that sound like your setup.
+
+Wield never updates NVIDIA graphics drivers automatically, on a schedule or as part of an "install all":
+
+- Installing one always takes a click on that driver.
+- If problems were reported, or the check failed, a confirm step shows them and you choose **Install anyway** or
+  **Cancel**.
+- App updates whose installer also replaces the graphics driver, such as the NVIDIA CUDA Toolkit, are never updated
+  silently either. See [Update Control](updates.md#3-update-or-download).
+
+Windows itself may still install a graphics driver through Windows Update on its own; that's outside Wield's
+control. The Group Policy **Do not include drivers with Windows Updates** stops Windows from installing any driver
+that way (Wield shows a notice when it's set).
+
+If a new driver misbehaves, roll it back: Device Manager → Display adapters → your card → Properties → Driver →
+**Roll Back Driver**.
 
 ## PC maker
 

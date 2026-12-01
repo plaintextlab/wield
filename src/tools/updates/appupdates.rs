@@ -171,7 +171,12 @@ pub fn update(list: Vec<Upgrade>, download_only: bool, tx: Sender<Progress>, sto
     let dir = download_dir();
     let mut log = Vec::new();
     for (i, u) in list.iter().enumerate() {
-        if stop.load(Ordering::Relaxed) {
+        // Never install an NVIDIA graphics driver silently, even if one reached this list.
+        let nvidia = !download_only && crate::tools::drivers::gpu::installs_nvidia_driver(&u.id, &u.name);
+        if stop.load(Ordering::Relaxed) || nvidia {
+            if nvidia {
+                log.push(format!("==== {} skipped: it also installs an NVIDIA graphics driver ====", u.name));
+            }
             send(Progress::Finished(i, Outcome::Skipped));
             continue;
         }

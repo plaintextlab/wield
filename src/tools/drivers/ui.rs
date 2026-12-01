@@ -1,6 +1,6 @@
 //! Driver Manager screen.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Label, Layout, Margin, RichText, Stroke, Ui, vec2};
@@ -9,6 +9,7 @@ use egui_phosphor::regular as icon;
 
 use super::devices::{self, Device, problem_text};
 use super::gpu::{self, Gpu, NvidiaDriver, Vendor};
+use super::nvissues::{self, DriverIssues};
 use super::oem::{self, Maker, Pc};
 use super::wu::{self, DriverUpdate};
 use crate::theme;
@@ -34,7 +35,7 @@ enum Filter {
 
 enum Done {
     Scan(Result<Vec<Device>, String>, Pc),
-    Check(Result<Vec<DriverUpdate>, String>, Vec<(String, Result<NvidiaDriver, String>)>),
+    Check(Result<Vec<DriverUpdate>, String>, Vec<(String, Result<NvidiaDriver, String>)>, Vec<(String, Result<DriverIssues, String>)>),
     Op(String, Result<String, String>, bool),
     Line(String),
 }
@@ -48,6 +49,10 @@ pub struct DriverManager {
     check_rx: Option<Receiver<Done>>,
     updates: Option<Result<Vec<DriverUpdate>, String>>,
     nvidia: Vec<(String, Result<NvidiaDriver, String>)>,
+    /// What users reported for each NVIDIA driver version Wield offers, keyed by version ("621.40").
+    issues: HashMap<String, Result<DriverIssues, String>>,
+    /// An NVIDIA driver waiting for the user to confirm it.
+    confirm: Option<Confirm>,
     studio: bool,
     selected: BTreeSet<String>,
     filter: Filter,
@@ -55,6 +60,15 @@ pub struct DriverManager {
     log: Vec<String>,
     check_on_load: bool,
     show_serial: bool,
+}
+
+/// NVIDIA drivers are only ever installed one at a time, after the user clicked that driver.
+#[derive(Clone)]
+enum Confirm {
+    /// From NVIDIA's driver service.
+    Nvidia(NvidiaDriver),
+    /// From Windows Update, with NVIDIA's version number when known.
+    Wu(DriverUpdate, Option<String>),
 }
 
 fn third_party(d: &Device) -> bool {
@@ -72,6 +86,8 @@ impl DriverManager {
             check_rx: None,
             updates: None,
             nvidia: Vec::new(),
+            issues: HashMap::new(),
+            confirm: None,
             studio: false,
             selected: BTreeSet::new(),
             filter: Filter::All,
@@ -164,7 +180,18 @@ impl DriverManager {
             let laptop = gpu::is_laptop();
             let nv: Vec<(String, Result<NvidiaDriver, String>)> = gpus.iter().map(|g| (g.dev_id.clone(), gpu::nvidia_latest(&g.dev_id, laptop, studio))).collect();
             let w = wu::search();
-            let _ = tx.send(Done::Check(w, nv));
+            // Every NVIDIA driver Wield is about to offer gets checked for reported problems first.
+            let mut versions: Vec<String> = nv.iter().filter_map(|(_, r)| r.as_ref().ok().map(|d| d.version.clone())).collect();
+            if let Ok(v) = &w {
+                versions.extend(v.iter().filter_map(|u| u.nvidia_version()));
+            }
+            versions.sort();
+            versions.dedup();
+            let issues = versions.into_iter().map(|v| {
+                let r = nvissues::lookup(&v);
+                (v, r)
+            }).collect();
+            let _ = tx.send(Done::Check(w, nv, issues));
             c.request_repaint();
         });
         self.check_rx = Some(rx);
@@ -182,19 +209,115 @@ impl DriverManager {
         self.rx = Some(rx);
     }
 
+    /// Downloads NVIDIA's installer, checks its signature and opens it. Only called from the user's click on that driver.
+    fn start_nvidia(&mut self, ctx: &egui::Context, d: NvidiaDriver) {
+        let label = format!("Downloading NVIDIA driver {} (about 700 MB)", d.version);
+        self.run(ctx, "NVIDIA driver", false, move || {
+            let f = gpu::download_nvidia(&d)?;
+            crate::win::shell::open(&f.display().to_string());
+            Ok(format!("NVIDIA's installer for {} is open. Follow its steps; the screen may flicker while it installs.", d.version))
+        });
+        self.busy_label = label;
+    }
+
+    /// Runs a Windows Update install, relaying its progress into this screen's channel.
+    fn start_wu(&mut self, ctx: &egui::Context, label: &str, job: impl FnOnce(std::sync::mpsc::Sender<wu::Progress>, egui::Context) + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (otx, orx) = std::sync::mpsc::channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || job(tx, c));
+        let c2 = ctx.clone();
+        std::thread::spawn(move || {
+            for p in rx {
+                let m = match p {
+                    wu::Progress::Line(l) => Done::Line(l),
+                    wu::Progress::Done(r) => Done::Op("Windows Update".into(), r, true),
+                };
+                let _ = otx.send(m);
+                c2.request_repaint();
+            }
+        });
+        self.log.clear();
+        self.busy_label = label.to_string();
+        self.rx = Some(orx);
+    }
+
+    /// The confirm step before any NVIDIA driver is installed, showing what users reported.
+    fn dialog(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.confirm.clone() else { return };
+        let (title, version) = match &c {
+            Confirm::Nvidia(d) => (format!("{} {}", d.name, d.version), Some(d.version.clone())),
+            Confirm::Wu(u, v) => (u.title.clone(), v.clone()),
+        };
+        let report = version.as_ref().and_then(|v| self.issues.get(v)).cloned();
+        let flagged = !matches!(&report, Some(Ok(d)) if !d.has_issues());
+        let (mut go, mut cancel) = (false, false);
+        let m = egui::Modal::new(egui::Id::new("nvidia_confirm")).show(ctx, |ui| {
+            ui.set_width(580.0);
+            ui.horizontal(|ui| {
+                let (ic, col) = if flagged { (icon::WARNING, theme::orange()) } else { (icon::GRAPHICS_CARD, theme::accent()) };
+                ui.label(RichText::new(ic).size(28.0).color(col));
+                ui.add(Label::new(RichText::new(format!("Install {title}?")).font(FontId::new(18.0, theme::heading_family()))).wrap());
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| match &version {
+                Some(v) => issues_block(ui, v, report.as_ref(), false),
+                None => {
+                    ui.label(RichText::new(format!("{} Wield couldn't tell which NVIDIA version this is, so it couldn't check for reported issues.", icon::WARNING)).color(theme::orange()));
+                }
+            });
+            ui.add_space(6.0);
+            ui.add(Label::new(match &c {
+                Confirm::Nvidia(_) => "Wield downloads NVIDIA's installer (about 700 MB), checks it's signed by NVIDIA and opens it. Nothing changes until you go through NVIDIA's installer.",
+                Confirm::Wu(..) => "Windows Update downloads and installs this driver now. The screen may go black for a moment.",
+            }).wrap());
+            ui.add(Label::new(RichText::new("If the new driver misbehaves: Device Manager → Display adapters → your card → Properties → Driver → Roll Back Driver, or reinstall your previous version from NVIDIA.").small().color(theme::text_dim())).wrap());
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let r = if flagged { theme::danger_button(ui, "Install anyway", theme::orange(), true) } else { theme::primary_button(ui, "Install") };
+                if r.clicked() {
+                    go = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if m.should_close() || cancel {
+            self.confirm = None;
+        }
+        if go {
+            self.confirm = None;
+            match c {
+                Confirm::Nvidia(d) => self.start_nvidia(ctx, d),
+                Confirm::Wu(u, _) => {
+                    let id = u.id.clone();
+                    self.start_wu(ctx, &format!("Installing {} from Windows Update…", u.title), move |tx, c| wu::install_nvidia(id, tx, c));
+                }
+            }
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context, toasts: &mut Toasts) {
         if let Some(rx) = &self.check_rx {
-            if let Ok(Done::Check(w, nv)) = rx.try_recv() {
+            if let Ok(Done::Check(w, nv, issues)) = rx.try_recv() {
                 self.check_rx = None;
                 if let Ok(v) = &w {
-                    self.selected = v.iter().map(|u| u.id.clone()).collect();
+                    // NVIDIA graphics drivers are never pre-selected: each needs its own click.
+                    self.selected = v.iter().filter(|u| !u.is_nvidia_display()).map(|u| u.id.clone()).collect();
                 }
                 self.updates = Some(w);
                 self.nvidia = nv;
+                self.issues = issues.into_iter().collect();
                 match self.update_count() {
                     Some(0) => toasts.success(ctx, "Your drivers are up to date."),
                     Some(n) => toasts.info(ctx, format!("{n} driver update(s) available.")),
                     None => {}
+                }
+                let mut flagged: Vec<&str> = self.issues.iter().filter(|(_, r)| r.as_ref().is_ok_and(|d| d.has_issues())).map(|(v, _)| v.as_str()).collect();
+                flagged.sort();
+                if !flagged.is_empty() {
+                    toasts.error(ctx, format!("Problems were reported with NVIDIA driver {}. Details are under Driver updates.", flagged.join(", ")));
                 }
             }
         }
@@ -236,6 +359,7 @@ impl DriverManager {
             self.scan(&ctx);
         }
         self.poll(&ctx, toasts);
+        self.dialog(&ctx);
         if self.busy() || self.check_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(400));
         }
@@ -584,17 +708,17 @@ impl DriverManager {
                                         ui.label(RichText::new(format!("{} Up to date: {} {} is the newest", icon::CHECK_CIRCLE, d.name, d.version)).color(theme::green()));
                                     }
                                 });
+                                let report = self.issues.get(&d.version).cloned();
+                                issues_block(ui, &d.version, report.as_ref(), checking);
                                 ui.horizontal(|ui| {
                                     let label = if newer { format!("{} Download and install {}", icon::DOWNLOAD_SIMPLE, d.version) } else { format!("{} Reinstall {}", icon::ARROW_CLOCKWISE, d.version) };
                                     let btn = if newer { egui::Button::new(RichText::new(label).color(theme::on_accent())).fill(theme::accent()) } else { egui::Button::new(label) };
-                                    if ui.add_enabled(!busy, btn).on_hover_text("Downloads NVIDIA's installer (about 700 MB), checks it's signed by NVIDIA, then opens it. Choose Express or Custom → Clean installation there.").clicked() {
-                                        let d2 = d.clone();
-                                        self.run(&ctx, "NVIDIA driver", false, move || {
-                                            let f = gpu::download_nvidia(&d2)?;
-                                            crate::win::shell::open(&f.display().to_string());
-                                            Ok(format!("NVIDIA's installer for {} is open. Follow its steps; the screen may flicker while it installs.", d2.version))
-                                        });
-                                        self.busy_label = format!("Downloading NVIDIA driver {} (about 700 MB)", d.version);
+                                    if ui.add_enabled(!busy, btn).on_hover_text("Downloads NVIDIA's installer (about 700 MB), checks it's signed by NVIDIA, then opens it. Choose Express or Custom → Clean installation there. If problems were reported with this version, or Wield couldn't check, it asks you first.").clicked() {
+                                        if report.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|i| !i.has_issues())) {
+                                            self.start_nvidia(&ctx, d.clone());
+                                        } else {
+                                            self.confirm = Some(Confirm::Nvidia(d.clone()));
+                                        }
                                     }
                                     if !d.details.is_empty() && ui.button(format!("{} Release notes", icon::ARROW_SQUARE_OUT)).clicked() {
                                         shell::open(&d.details);
@@ -654,6 +778,33 @@ impl DriverManager {
                 Some(Ok(v)) => {
                     let v = v.clone();
                     for u in &v {
+                        if u.is_nvidia_display() {
+                            // Never part of "Install selected": its own button, a confirm step, and the reported issues first.
+                            let ver = u.nvidia_version();
+                            let report = ver.as_ref().and_then(|x| self.issues.get(x)).cloned();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(icon::GRAPHICS_CARD).color(theme::accent()));
+                                ui.label(RichText::new(&u.title).strong());
+                                theme::badge(ui, ver.as_ref().map(|x| format!("NVIDIA {x}")).unwrap_or_else(|| "NVIDIA graphics driver".into()), theme::accent());
+                                ui.label(RichText::new(format!("{} · {}", u.date, format_bytes(u.size))).small().color(theme::text_dim()));
+                            });
+                            ui.indent(format!("nv_{}", u.id), |ui| {
+                                match &ver {
+                                    Some(x) => issues_block(ui, x, report.as_ref(), checking),
+                                    None => {
+                                        ui.label(RichText::new(format!("{} Wield couldn't read NVIDIA's version number from this update, so it couldn't check for reported issues.", icon::WARNING)).color(theme::orange()));
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.add_enabled(elevated && !busy, egui::Button::new(format!("{} Install this NVIDIA driver…", icon::DOWNLOAD_SIMPLE))).on_disabled_hover_text(if elevated { "Wait for the current task to finish" } else { "Needs administrator rights" }).clicked() {
+                                        self.confirm = Some(Confirm::Wu(u.clone(), ver.clone()));
+                                    }
+                                    ui.label(RichText::new("Not included in Install selected: NVIDIA graphics drivers are installed one at a time, after you confirm.").small().color(theme::text_dim()));
+                                });
+                            });
+                            ui.add_space(4.0);
+                            continue;
+                        }
                         ui.horizontal(|ui| {
                             let mut on = self.selected.contains(&u.id);
                             if ui.checkbox(&mut on, RichText::new(&u.title).strong()).changed() {
@@ -667,29 +818,12 @@ impl DriverManager {
                         });
                     }
                     ui.add_space(6.0);
-                    let n = self.selected.len();
+                    // Only listed, non-NVIDIA-graphics drivers can go in the bulk install.
+                    let ids: Vec<String> = self.selected.iter().filter(|id| v.iter().any(|u| &u.id == *id && !u.is_nvidia_display())).cloned().collect();
+                    let n = ids.len();
                     ui.horizontal(|ui| {
                         if ui.add_enabled(n > 0 && elevated && !busy, egui::Button::new(RichText::new(format!("{} Install {n} selected", icon::DOWNLOAD_SIMPLE)).color(theme::on_accent())).fill(theme::accent())).on_disabled_hover_text(if elevated { "Select drivers first" } else { "Needs administrator rights" }).clicked() {
-                            let ids: Vec<String> = self.selected.iter().cloned().collect();
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            let (otx, orx) = std::sync::mpsc::channel();
-                            let c = ctx.clone();
-                            std::thread::spawn(move || wu::install(ids, tx, c));
-                            // Relay Windows Update progress into this screen's channel.
-                            let c2 = ctx.clone();
-                            std::thread::spawn(move || {
-                                for p in rx {
-                                    let m = match p {
-                                        wu::Progress::Line(l) => Done::Line(l),
-                                        wu::Progress::Done(r) => Done::Op("Windows Update".into(), r, true),
-                                    };
-                                    let _ = otx.send(m);
-                                    c2.request_repaint();
-                                }
-                            });
-                            self.log.clear();
-                            self.busy_label = "Installing drivers from Windows Update…".into();
-                            self.rx = Some(orx);
+                            self.start_wu(&ctx, "Installing drivers from Windows Update…", move |tx, c| wu::install(ids, tx, c));
                         }
                         ui.label(RichText::new("A restore point is a good idea first (Backup & Restore → System Restore).").small().color(theme::text_dim()));
                     });
@@ -807,6 +941,89 @@ fn stat(ui: &mut Ui, w: f32, color: Color32, ic: &str, head: &str, sub: &str) ->
             });
         });
     r.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// What users reported for an NVIDIA driver version, next to that driver. Problems get a warning panel;
+/// a failed lookup says so rather than staying silent.
+fn issues_block(ui: &mut Ui, version: &str, r: Option<&Result<DriverIssues, String>>, checking: bool) {
+    fn forum_button(ui: &mut Ui, url: &str, label: String) {
+        if ui.button(format!("{} {label}", icon::ARROW_SQUARE_OUT)).on_hover_text(url).clicked() {
+            shell::open(url);
+        }
+    }
+    match r {
+        None if checking => {
+            ui.label(RichText::new(format!("Checking NVIDIA's forum for problems reported with {version}…")).color(theme::text_dim()));
+        }
+        None => {
+            ui.label(RichText::new(format!("{} Reported problems with {version} haven't been checked. Click Check for driver updates first.", icon::WARNING)).color(theme::orange()));
+        }
+        Some(Err(e)) => {
+            warning_panel(ui, theme::orange(), |ui| {
+                ui.add(Label::new(RichText::new(format!("{} {e}", icon::WARNING)).color(theme::orange()).strong()).wrap());
+                ui.add(Label::new(format!("Look at NVIDIA's driver feedback forum for problems with {version} before installing.")).wrap());
+                forum_button(ui, nvissues::FORUM_URL, "NVIDIA's driver feedback forum".into());
+            });
+        }
+        Some(Ok(d)) if d.has_issues() => {
+            warning_panel(ui, theme::orange(), |ui| {
+                ui.add(Label::new(RichText::new(format!("{} Problems reported with {version}: {}", icon::WARNING, d.summary())).color(theme::orange()).strong()).wrap());
+                if !d.open_issues.is_empty() {
+                    ui.label(RichText::new("NVIDIA's open issues for this version:").small().color(theme::text_dim()));
+                    for i in &d.open_issues {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("•").color(theme::orange()));
+                            ui.add(Label::new(i.as_str()).wrap());
+                        });
+                    }
+                }
+                if !d.reports.is_empty() {
+                    ui.label(RichText::new("Users' reports (most discussed first):").small().color(theme::text_dim()));
+                    for t in d.reports.iter().take(5) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("•").color(theme::orange()));
+                            if ui.link(t.title.as_str()).on_hover_text(t.url.as_str()).clicked() {
+                                shell::open(&t.url);
+                            }
+                            if t.replies > 0 {
+                                ui.label(RichText::new(format!("({} repl{})", t.replies, if t.replies == 1 { "y" } else { "ies" })).small().color(theme::text_dim()));
+                            }
+                        });
+                    }
+                    if d.reports.len() > 5 {
+                        ui.label(RichText::new(format!("…and {} more on NVIDIA's forum.", d.reports.len() - 5)).small().color(theme::text_dim()));
+                    }
+                }
+                match &d.thread {
+                    Some(t) => forum_button(ui, &t.url, format!("NVIDIA's feedback thread for {version} ({} replies)", t.replies)),
+                    None => forum_button(ui, nvissues::FORUM_URL, "NVIDIA's driver feedback forum".into()),
+                }
+            });
+        }
+        Some(Ok(d)) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{} No problems reported with {version} on NVIDIA's forum so far.", icon::CHECK_CIRCLE)).color(theme::green()));
+                if let Some(t) = &d.thread {
+                    if ui.link(format!("Feedback thread ({} replies)", t.replies)).on_hover_text(t.url.as_str()).clicked() {
+                        shell::open(&t.url);
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn warning_panel(ui: &mut Ui, color: Color32, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    ui.add_space(4.0);
 }
 
 fn section(ui: &mut Ui, ic: &str, title: &str, blurb: &str) {
